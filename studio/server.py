@@ -301,6 +301,7 @@ class StudioRuntime:
         else:
             api_key = self._resolve_engine_api_key(kind)
 
+        self.colab.stop_ssh_tunnel_if_unused(upstream)
         self.config.set_selection(engine_kind=kind, maya_mode=mode, upstream_url=upstream)
         self.proxy.set_upstream(upstream, engine_kind=kind, api_key=api_key)
         self.refresh_telemetry_now()

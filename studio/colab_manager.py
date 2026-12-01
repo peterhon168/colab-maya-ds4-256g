@@ -934,9 +934,14 @@ class ColabManager:
         self._keepalive_thread: threading.Thread | None = None
         self._keepalive_stop_ev = threading.Event()
         self._keepalive_session: str = config.selected_session
+        self._ssh_lock = threading.Lock()
         self._ssh_tunnel_proc: subprocess.Popen[str] | None = None
         self._ssh_tunnel_port: int | None = None
         self._ssh_tunnel_session: str = ""
+        self._ssh_tunnel_remote_port: int = 8000
+        self._ssh_tunnel_engine_kind: str = "maya"
+        self._ssh_watchdog_stop = threading.Event()
+        self._ssh_watchdog_thread: threading.Thread | None = None
 
     def _build_subprocess_env(self) -> dict[str, str]:
         _sync_macos_system_proxies_to_env()
@@ -1422,7 +1427,9 @@ class ColabManager:
         if not tunnel_url and (processes.get("maya_alive") or processes.get("strata_alive")):
             tunnel_url = self._active_ssh_tunnel_url(sess)
             if not tunnel_url and not deploy_busy and not processes.get("cloudflared_alive"):
-                tunnel_url = self._open_ssh_tunnel_fallback(sess, remote_port=8000)
+                tunnel_url = self._open_ssh_tunnel_fallback(
+                    sess, remote_port=8000, engine_kind=detected_kind
+                )
 
         if tunnel_url:
             api_key = self.config.read_credential_file(
@@ -1655,9 +1662,8 @@ class ColabManager:
             self.logs.emit("keepalive", "info", f"已停止 Studio 托管保活守护 (session={sess})")
         return {"ok": True, "keepalive_running": False, "external": False, "pids": [], "stopped_studio": stopped_studio}
 
-    def _stop_ssh_tunnel(self) -> None:
-        """终止由 Studio 托管的 Colab SSH 备用端口转发进程。"""
-        proc = self._ssh_tunnel_proc
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str] | None) -> None:
         if proc is not None and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -1667,36 +1673,61 @@ class ColabManager:
                     proc.kill()
                 except Exception:
                     pass
-        self._ssh_tunnel_proc = None
-        self._ssh_tunnel_port = None
-        self._ssh_tunnel_session = ""
+
+    @staticmethod
+    def _is_loopback_port_open(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                return True
+        except OSError:
+            return False
+
+    def _stop_ssh_tunnel(self) -> None:
+        """终止由 Studio 托管的 Colab SSH 备用端口转发进程与自动重连保活线程。"""
+        with self._ssh_lock:
+            self._ssh_watchdog_stop.set()
+            proc = self._ssh_tunnel_proc
+            watchdog = self._ssh_watchdog_thread
+            self._ssh_tunnel_proc = None
+            self._ssh_tunnel_port = None
+            self._ssh_tunnel_session = ""
+            self._ssh_watchdog_thread = None
+        self._terminate_proc(proc)
+        if watchdog is not None and watchdog is not threading.current_thread() and watchdog.is_alive():
+            watchdog.join(timeout=2.0)
+
+    def stop_ssh_tunnel_if_unused(self, new_upstream_url: str) -> None:
+        """当上游切换离开当前 SSH 回环隧道地址时，自动清理备用隧道及其守护线程。"""
+        with self._ssh_lock:
+            port = self._ssh_tunnel_port
+        if port is None:
+            return
+        expected = f"http://127.0.0.1:{port}"
+        if (new_upstream_url or "").strip().rstrip("/") != expected:
+            self._stop_ssh_tunnel()
 
     def _active_ssh_tunnel_url(self, session: str) -> str:
         """若本机已有存活的同会话 SSH 转发端口且仍在监听，直接复用其本地地址。"""
-        proc = self._ssh_tunnel_proc
-        port = self._ssh_tunnel_port
-        if proc is None or port is None or self._ssh_tunnel_session != session or proc.poll() is not None:
+        with self._ssh_lock:
+            proc = self._ssh_tunnel_proc
+            port = self._ssh_tunnel_port
+            same_session = self._ssh_tunnel_session == session
+        if proc is None or port is None or not same_session or proc.poll() is not None:
             return ""
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return f"http://127.0.0.1:{port}"
-        except OSError:
-            return ""
+        return f"http://127.0.0.1:{port}" if self._is_loopback_port_open(port) else ""
 
-    def _open_ssh_tunnel_fallback(self, session: str, *, remote_port: int = 8000) -> str:
-        """当 Cloudflare 429 限流导致快速隧道失效时，通过 colab ssh --proxy-mode 建立本地回环转发。"""
-        existing = self._active_ssh_tunnel_url(session)
-        if existing:
-            return existing
+    def _spawn_ssh_forward_process(
+        self, *, session: str, local_port: int, remote_port: int
+    ) -> tuple[subprocess.Popen[str] | None, str]:
+        """拉起单条 colab ssh 端口转发并等待本地回环端口就绪（日志写入文件避免管道满缓冲死锁）。"""
         if not self.colab_bin:
-            return ""
+            return None, "未找到 colab CLI"
         ssh_key = _find_local_ssh_key()
         if ssh_key is None:
-            self.logs.emit("colab", "warn", "未找到本机 ~/.ssh/id_ed25519 或 id_ecdsa 私钥，无法自动建立 SSH 备用隧道")
-            return ""
+            return None, "未找到本机 ~/.ssh/id_ed25519 或 id_ecdsa 私钥"
 
-        self._stop_ssh_tunnel()
-        local_port = _alloc_loopback_port()
+        safe_sess = re.sub(r"[^a-zA-Z0-9_-]", "_", session or "easycolab")
+        log_path = Path(tempfile.gettempdir()) / f"studio-ssh-tunnel-{safe_sess}.log"
         proxy_cmd = f"{shlex.quote(self.colab_bin)} ssh --proxy-mode -s {shlex.quote(session)}"
         cmd = [
             "ssh",
@@ -1713,49 +1744,167 @@ class ColabManager:
             f"root@colab-{session}",
         ]
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=self._build_subprocess_env(),
-                start_new_session=True,
-            )
+            log_fh = open(log_path, "w", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log_fh,
+                    text=True,
+                    env=self._build_subprocess_env(),
+                    start_new_session=True,
+                )
+            finally:
+                log_fh.close()
         except Exception as exc:
-            self.logs.emit("colab", "warn", f"启动 Colab SSH 备用隧道失败: {exc}")
-            return ""
+            return None, str(exc)
 
         deadline = time.monotonic() + 14.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 err_tail = ""
                 try:
-                    err_tail = (proc.stderr.read() if proc.stderr else "").strip()[-240:]
+                    err_tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-240:]
                 except Exception:
                     pass
-                self.logs.emit("colab", "warn", f"Colab SSH 备用隧道提前退出: {err_tail or proc.returncode}")
-                return ""
-            try:
-                with socket.create_connection(("127.0.0.1", local_port), timeout=0.4):
-                    self._ssh_tunnel_proc = proc
-                    self._ssh_tunnel_port = local_port
-                    self._ssh_tunnel_session = session
-                    url = f"http://127.0.0.1:{local_port}"
-                    self.logs.emit("colab", "warn", f"Cloudflare 快速隧道不可用，已自动切换 Colab SSH 本地直连隧道: {url}")
-                    return url
-            except OSError:
-                time.sleep(0.4)
+                return None, err_tail or f"exit={proc.returncode}"
+            if self._is_loopback_port_open(local_port):
+                return proc, ""
+            time.sleep(0.4)
 
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-            proc.wait(timeout=3)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        self.logs.emit("colab", "warn", "Colab SSH 备用隧道在 14s 内未建立监听，已清理进程")
-        return ""
+        self._terminate_proc(proc)
+        return None, "14s 内未建立监听"
+
+    def _ssh_tunnel_watchdog_loop(
+        self, stop_ev: threading.Event, session: str, remote_port: int
+    ) -> None:
+        """监控 Studio 托管 SSH 备用隧道，遇到 Colab WebSocket 超时断线时自动等待槽位释放并重连。"""
+        backoff_steps = (0.0, 3.0, 6.0, 12.0, 25.0)
+        fail_streak = 0
+        while not stop_ev.wait(3.0):
+            with self._ssh_lock:
+                if self._ssh_tunnel_session != session or self._ssh_tunnel_port is None:
+                    return
+                proc = self._ssh_tunnel_proc
+                port = self._ssh_tunnel_port
+                kind = self._ssh_tunnel_engine_kind
+
+            if proc is not None and proc.poll() is None and self._is_loopback_port_open(port):
+                fail_streak = 0
+                continue
+
+            self.logs.emit(
+                "colab",
+                "warn",
+                f"检测到 Colab SSH 备用隧道 ({session} -> :{port}) 断开，正在等待远端释放会话并自动重连...",
+            )
+            self._terminate_proc(proc)
+            if stop_ev.wait(2.5):
+                return
+
+            while not stop_ev.is_set():
+                with self._ssh_lock:
+                    if self._ssh_tunnel_session != session:
+                        return
+                target_port = port if not self._is_loopback_port_open(port) else _alloc_loopback_port()
+                new_proc, err_msg = self._spawn_ssh_forward_process(
+                    session=session, local_port=target_port, remote_port=remote_port
+                )
+                if new_proc is not None:
+                    new_url = f"http://127.0.0.1:{target_port}"
+                    with self._ssh_lock:
+                        if stop_ev.is_set() or self._ssh_tunnel_session != session:
+                            self._terminate_proc(new_proc)
+                            return
+                        self._ssh_tunnel_proc = new_proc
+                        self._ssh_tunnel_port = target_port
+                    if target_port != port:
+                        api_key = self.config.read_credential_file(
+                            "strata_api_key" if kind == "strata" else "maya_api_key"
+                        )
+                        self.config.set_selection(session=session, engine_kind=kind, upstream_url=new_url)
+                        self.proxy.set_upstream(new_url, engine_kind=kind, api_key=api_key)
+                    if self.on_telemetry_refresh is not None:
+                        try:
+                            self.on_telemetry_refresh()
+                        except Exception:
+                            pass
+                    self.logs.emit(
+                        "colab",
+                        "success",
+                        f"Colab SSH 备用隧道已自动重连恢复 ({session} -> {new_url}, PID={new_proc.pid})",
+                    )
+                    fail_streak = 0
+                    break
+
+                fail_streak += 1
+                self.logs.emit("colab", "warn", f"SSH 备用隧道第 {fail_streak} 次重连失败: {err_msg}")
+                if fail_streak % 6 == 0:
+                    snap = self.refresh_auth_status(log_event=False)
+                    active_names = {
+                        str(item.get("name") or "")
+                        for item in (snap.get("sessions") or [])
+                        if isinstance(item, dict)
+                    }
+                    if snap.get("logged_in") and session not in active_names:
+                        self.logs.emit(
+                            "colab",
+                            "warn",
+                            f"检测到 Colab 会话 '{session}' 已释放，停止 SSH 备用隧道自动重连",
+                        )
+                        with self._ssh_lock:
+                            if self._ssh_tunnel_session == session:
+                                self._ssh_tunnel_proc = None
+                                self._ssh_tunnel_port = None
+                                self._ssh_tunnel_session = ""
+                        return
+
+                delay = backoff_steps[min(fail_streak, len(backoff_steps) - 1)]
+                if delay > 0 and stop_ev.wait(delay):
+                    return
+
+    def _open_ssh_tunnel_fallback(
+        self, session: str, *, remote_port: int = 8000, engine_kind: str = ""
+    ) -> str:
+        """当 Cloudflare 429 限流导致快速隧道失效时，通过 colab ssh --proxy-mode 建立本地回环转发并启用自动重连保活。"""
+        existing = self._active_ssh_tunnel_url(session)
+        if existing:
+            return existing
+
+        self._stop_ssh_tunnel()
+        local_port = _alloc_loopback_port()
+        proc, err_msg = self._spawn_ssh_forward_process(
+            session=session, local_port=local_port, remote_port=remote_port
+        )
+        if proc is None:
+            self.logs.emit("colab", "warn", f"启动 Colab SSH 备用隧道失败: {err_msg}")
+            return ""
+
+        kind = engine_kind if engine_kind in ("maya", "strata") else self.config.engine_kind
+        stop_ev = threading.Event()
+        watchdog = threading.Thread(
+            target=self._ssh_tunnel_watchdog_loop,
+            args=(stop_ev, session, remote_port),
+            name=f"studio-ssh-watchdog-{session}",
+            daemon=True,
+        )
+        with self._ssh_lock:
+            self._ssh_tunnel_proc = proc
+            self._ssh_tunnel_port = local_port
+            self._ssh_tunnel_session = session
+            self._ssh_tunnel_remote_port = remote_port
+            self._ssh_tunnel_engine_kind = kind
+            self._ssh_watchdog_stop = stop_ev
+            self._ssh_watchdog_thread = watchdog
+        watchdog.start()
+
+        url = f"http://127.0.0.1:{local_port}"
+        self.logs.emit(
+            "colab",
+            "warn",
+            f"Cloudflare 快速隧道不可用，已自动切换 Colab SSH 本地直连隧道（含断线自动重连保活）: {url}",
+        )
+        return url
 
     def deploy(
         self,
@@ -1896,6 +2045,7 @@ class ColabManager:
 
     def _deploy_worker(self, gpu: str, session: str, engine_kind: str, mode_id: str) -> None:
         try:
+            self._stop_ssh_tunnel()
             self.logs.emit("deploy", "info", f"[1/6] 开始部署 {engine_kind} ({mode_id}) 至 Colab '{session}' ({gpu})...")
             if not self.colab_bin:
                 raise RuntimeError("未检测到 colab CLI 可执行文件")
@@ -2070,7 +2220,9 @@ class ColabManager:
                 time.sleep(3.0)
 
             if not tunnel_url:
-                tunnel_url = self._open_ssh_tunnel_fallback(session, remote_port=8000)
+                tunnel_url = self._open_ssh_tunnel_fallback(
+                    session, remote_port=8000, engine_kind=engine_kind
+                )
                 if tunnel_url:
                     self._set_deployment(
                         phase="tunneling",
