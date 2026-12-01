@@ -2439,7 +2439,21 @@ fi
 : > "$WORK_DIR/maya-ds4.log"
 env $PRELOAD_ENV MAYA_SH=1 nohup "$WORK_DIR/.venv/bin/python" "$WORK_DIR/maya.py" --config "$WORK_DIR/maya-ds4.json" --port 8000 --plain > "$WORK_DIR/maya-console.log" 2>&1 < /dev/null &
 if ! pgrep -f "cloudflared.*8000" >/dev/null 2>&1; then
-  nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 > "$WORK_DIR/cloudflared.log" 2>&1 < /dev/null &
+  nohup bash -c '
+    log_file="'"$WORK_DIR"'/cloudflared.log"
+    delays=(0 4 6 10 15)
+    protos=("" "--protocol http2" "" "--protocol http2" "")
+    for idx in "${!delays[@]}"; do
+      d="${delays[$idx]}"
+      [ "$d" -gt 0 ] && sleep "$d"
+      proto="${protos[$idx]}"
+      : > "$log_file"
+      /usr/local/bin/cloudflared tunnel --no-autoupdate $proto --url http://127.0.0.1:8000 > "$log_file" 2>&1
+      if grep -qE "https://[a-zA-Z0-9-]+\.trycloudflare\.com" "$log_file" 2>/dev/null; then
+        break
+      fi
+    done
+  ' > /dev/null 2>&1 < /dev/null &
 fi
 
 sleep 5

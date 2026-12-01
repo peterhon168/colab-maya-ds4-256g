@@ -7,8 +7,10 @@ import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -826,6 +828,60 @@ def _is_health_ready(health: Any) -> bool:
     return st in ("ok", "ready", "healthy", "loaded", "idle", "busy", "generating")
 
 
+def _find_local_ssh_key() -> Path | None:
+    """定位本机可供 colab ssh 使用的 ed25519 / ecdsa 私钥路径。"""
+    ssh_dir = Path.home() / ".ssh"
+    for name in ("id_ed25519", "id_ecdsa"):
+        cand = ssh_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _alloc_loopback_port() -> int:
+    """分配一个当前空闲的 127.0.0.1 临时监听端口。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _advance_boot_log_stage(
+    ln: str,
+    *,
+    pre_stage: int,
+    in_download_stage: bool,
+    in_compile_stage: bool,
+    compile_stage: int,
+) -> tuple[int, bool, bool, int]:
+    """根据远端引导日志推进阶段状态机，防止下载前装包日志误触发编译阶段遮盖分片进度条。"""
+    if "[2/6]" in ln:
+        pre_stage = max(pre_stage, 1)
+    if "[3/6]" in ln:
+        pre_stage = max(pre_stage, 2)
+    if "[4/6]" in ln:
+        in_download_stage = True
+        in_compile_stage = False
+        compile_stage = 0
+    if "dspark.bin" in ln or "vision.bin" in ln:
+        pre_stage = max(pre_stage, 3)
+    if "[5/6]" in ln:
+        in_compile_stage = True
+        in_download_stage = False
+        compile_stage = max(compile_stage, 1)
+    if "[6/6]" in ln:
+        in_compile_stage = True
+        in_download_stage = False
+        compile_stage = max(compile_stage, 2)
+    if in_compile_stage:
+        if "libcurl4-openssl-dev" in ln or "maya_url_token_refresher" in ln:
+            compile_stage = max(compile_stage, 3)
+        if "gcs_tls_pread" in ln:
+            compile_stage = max(compile_stage, 4)
+        if "trycloudflare.com" in ln or "启动已提交" in ln or ("maya.py" in ln and "[6/6]" not in ln):
+            compile_stage = max(compile_stage, 5)
+    return pre_stage, in_download_stage, in_compile_stage, compile_stage
+
+
 class ColabManager:
     """Coordinates Colab OAuth, G4-safe VM provisioning, non-destructive attach, keepalive & exec."""
 
@@ -878,6 +934,9 @@ class ColabManager:
         self._keepalive_thread: threading.Thread | None = None
         self._keepalive_stop_ev = threading.Event()
         self._keepalive_session: str = config.selected_session
+        self._ssh_tunnel_proc: subprocess.Popen[str] | None = None
+        self._ssh_tunnel_port: int | None = None
+        self._ssh_tunnel_session: str = ""
 
     def _build_subprocess_env(self) -> dict[str, str]:
         _sync_macos_system_proxies_to_env()
@@ -1360,6 +1419,11 @@ class ColabManager:
 
         self.refresh_auth_status(log_event=False)
 
+        if not tunnel_url and (processes.get("maya_alive") or processes.get("strata_alive")):
+            tunnel_url = self._active_ssh_tunnel_url(sess)
+            if not tunnel_url and not deploy_busy and not processes.get("cloudflared_alive"):
+                tunnel_url = self._open_ssh_tunnel_fallback(sess, remote_port=8000)
+
         if tunnel_url:
             api_key = self.config.read_credential_file(
                 "strata_api_key" if detected_kind == "strata" else "maya_api_key"
@@ -1590,6 +1654,108 @@ class ColabManager:
         if stopped_studio:
             self.logs.emit("keepalive", "info", f"已停止 Studio 托管保活守护 (session={sess})")
         return {"ok": True, "keepalive_running": False, "external": False, "pids": [], "stopped_studio": stopped_studio}
+
+    def _stop_ssh_tunnel(self) -> None:
+        """终止由 Studio 托管的 Colab SSH 备用端口转发进程。"""
+        proc = self._ssh_tunnel_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._ssh_tunnel_proc = None
+        self._ssh_tunnel_port = None
+        self._ssh_tunnel_session = ""
+
+    def _active_ssh_tunnel_url(self, session: str) -> str:
+        """若本机已有存活的同会话 SSH 转发端口且仍在监听，直接复用其本地地址。"""
+        proc = self._ssh_tunnel_proc
+        port = self._ssh_tunnel_port
+        if proc is None or port is None or self._ssh_tunnel_session != session or proc.poll() is not None:
+            return ""
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return f"http://127.0.0.1:{port}"
+        except OSError:
+            return ""
+
+    def _open_ssh_tunnel_fallback(self, session: str, *, remote_port: int = 8000) -> str:
+        """当 Cloudflare 429 限流导致快速隧道失效时，通过 colab ssh --proxy-mode 建立本地回环转发。"""
+        existing = self._active_ssh_tunnel_url(session)
+        if existing:
+            return existing
+        if not self.colab_bin:
+            return ""
+        ssh_key = _find_local_ssh_key()
+        if ssh_key is None:
+            self.logs.emit("colab", "warn", "未找到本机 ~/.ssh/id_ed25519 或 id_ecdsa 私钥，无法自动建立 SSH 备用隧道")
+            return ""
+
+        self._stop_ssh_tunnel()
+        local_port = _alloc_loopback_port()
+        proxy_cmd = f"{shlex.quote(self.colab_bin)} ssh --proxy-mode -s {shlex.quote(session)}"
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", f"ProxyCommand={proxy_cmd}",
+            "-i", str(ssh_key),
+            "-N",
+            "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+            f"root@colab-{session}",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=self._build_subprocess_env(),
+                start_new_session=True,
+            )
+        except Exception as exc:
+            self.logs.emit("colab", "warn", f"启动 Colab SSH 备用隧道失败: {exc}")
+            return ""
+
+        deadline = time.monotonic() + 14.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err_tail = ""
+                try:
+                    err_tail = (proc.stderr.read() if proc.stderr else "").strip()[-240:]
+                except Exception:
+                    pass
+                self.logs.emit("colab", "warn", f"Colab SSH 备用隧道提前退出: {err_tail or proc.returncode}")
+                return ""
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=0.4):
+                    self._ssh_tunnel_proc = proc
+                    self._ssh_tunnel_port = local_port
+                    self._ssh_tunnel_session = session
+                    url = f"http://127.0.0.1:{local_port}"
+                    self.logs.emit("colab", "warn", f"Cloudflare 快速隧道不可用，已自动切换 Colab SSH 本地直连隧道: {url}")
+                    return url
+            except OSError:
+                time.sleep(0.4)
+
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self.logs.emit("colab", "warn", "Colab SSH 备用隧道在 14s 内未建立监听，已清理进程")
+        return ""
 
     def deploy(
         self,
@@ -1904,7 +2070,25 @@ class ColabManager:
                 time.sleep(3.0)
 
             if not tunnel_url:
-                raise RuntimeError("未检测到 Cloudflare 隧道 URL，请检查远端 cloudflared.log")
+                tunnel_url = self._open_ssh_tunnel_fallback(session, remote_port=8000)
+                if tunnel_url:
+                    self._set_deployment(
+                        phase="tunneling",
+                        step_index=5,
+                        step_label="SSH 备用隧道已就绪",
+                        percent=55.8,
+                        sub_percent=100.0,
+                        detail=f"Cloudflare 限流，已自动降级为本机直连 ({tunnel_url})",
+                        eta_text="正在进入权重装载阶段",
+                    )
+                    self.config.set_selection(session=session, engine_kind=engine_kind, upstream_url=tunnel_url)
+                    api_key = self.config.read_credential_file(
+                        "strata_api_key" if engine_kind == "strata" else "maya_api_key"
+                    )
+                    self.proxy.set_upstream(tunnel_url, engine_kind=engine_kind, api_key=api_key)
+
+            if not tunnel_url:
+                raise RuntimeError("未检测到 Cloudflare 隧道 URL 且 SSH 备用隧道不可用，请检查远端 cloudflared.log")
 
             # Step 6: Bind proxy, start keepalive & wait for full weight load into VRAM/RAM
             self._set_deployment(
@@ -2082,33 +2266,13 @@ class ColabManager:
                 if not ln:
                     continue
                 self.logs.emit("deploy", "info", ln)
-                if "[2/6]" in ln:
-                    pre_stage = max(pre_stage, 1)
-                if "[3/6]" in ln:
-                    pre_stage = max(pre_stage, 2)
-                if "[4/6]" in ln:
-                    in_download_stage = True
-                if "dspark.bin" in ln or "vision.bin" in ln:
-                    pre_stage = max(pre_stage, 3)
-                if "[5/6]" in ln:
-                    in_compile_stage = True
-                    in_download_stage = False
-                    compile_stage = max(compile_stage, 1)
-                if "[6/6]" in ln:
-                    in_compile_stage = True
-                    in_download_stage = False
-                    compile_stage = max(compile_stage, 2)
-                if "libcurl4-openssl-dev" in ln or "maya_url_token_refresher" in ln:
-                    in_compile_stage = True
-                    in_download_stage = False
-                    compile_stage = max(compile_stage, 3)
-                if "gcs_tls_pread" in ln:
-                    in_compile_stage = True
-                    in_download_stage = False
-                    compile_stage = max(compile_stage, 4)
-                if "trycloudflare.com" in ln or "maya.py" in ln:
-                    if in_compile_stage:
-                        compile_stage = max(compile_stage, 5)
+                pre_stage, in_download_stage, in_compile_stage, compile_stage = _advance_boot_log_stage(
+                    ln,
+                    pre_stage=pre_stage,
+                    in_download_stage=in_download_stage,
+                    in_compile_stage=in_compile_stage,
+                    compile_stage=compile_stage,
+                )
 
             now = time.monotonic()
             dt = max(0.1, now - prev_t)
@@ -2285,6 +2449,8 @@ class ColabManager:
 
         sess = (session or self.config.selected_session or "easycolab").strip()
         self.keepalive(enabled=False, session=sess)
+        if self._ssh_tunnel_session == sess:
+            self._stop_ssh_tunnel()
 
         res = self._run_bridge("stop_session", sess, timeout=35.0)
         if res is None and self.colab_bin:
@@ -2523,6 +2689,8 @@ class ColabManager:
                 f"[热切 EasyColab] 开始清理 '{sess}' 上的 Maya LLM 占用（绝不释放 Colab {gpu_label} 实例）...",
             )
             self.keepalive(enabled=False, session=sess)
+            if self._ssh_tunnel_session == sess:
+                self._stop_ssh_tunnel()
 
             rm_block = (
                 "    for p in ('/content/maya-models', '/content/project-maya', '/dev/shm/mmproj'):\n"
